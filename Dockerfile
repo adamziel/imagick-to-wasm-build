@@ -32,8 +32,8 @@ WORKDIR /src/ImageMagick
 # - Disable features requiring OS/threads or delegates we won’t provide here.
 # - Build static only; these .a archives are LLVM bitcode built by emcc.
 # - Use emconfigure/emmake to cross-compile tests correctly.
-ENV EMCC_CFLAGS="-O3 -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1"
-ENV EMCC_LDFLAGS="-O3 -s USE_ZLIB=1 -s ALLOW_MEMORY_GROWTH=1"
+ENV EMCC_CFLAGS="-O3 -s USE_ZLIB=1 -s USE_LIBPNG=1 -s USE_LIBJPEG=1 -s ALLOW_MEMORY_GROWTH=1"
+ENV EMCC_LDFLAGS="-O3 -s USE_ZLIB=1 -s USE_LIBPNG=1 -s USE_LIBJPEG=1 -s ALLOW_MEMORY_GROWTH=1"
 
 RUN \
   emconfigure ./configure \
@@ -50,8 +50,8 @@ RUN \
     --with-modules=no \
     --with-threads=no \
     --enable-delegate-build=no \
-    --with-png=no \
-    --with-jpeg=no \
+    --with-png=yes \
+    --with-jpeg=yes \
     --with-zlib=yes \
     --with-tiff=no \
     --with-xml=no \
@@ -96,7 +96,7 @@ RUN emcc /work/wand_version.c \
       -I/dist/include/ImageMagick-7 \
       -DMAGICKCORE_QUANTUM_DEPTH=16 -DMAGICKCORE_HDRI_ENABLE=0 \
       -L/dist/lib -lMagickWand-7.Q16 -lMagickCore-7.Q16 \
-      -s USE_ZLIB=1 \
+      -s USE_ZLIB=1 -s USE_LIBPNG=1 -s USE_LIBJPEG=1 \
       -s ALLOW_MEMORY_GROWTH=1 \
       -s MODULARIZE=1 -s EXPORT_ES6=1 \
       -s ENVIRONMENT=web,worker,node \
@@ -111,6 +111,61 @@ RUN echo "\nBuilt artifacts in /dist:\n" \
  && echo "- lib/*.a (static bitcode libs)" \
  && echo "- examples/wand_version.mjs (wasm+js demo)" \
  && echo
+
+# Additional example: simple resize operation returning PPM from a memory blob
+RUN cat > /work/wand_ops.c <<'EOF' \
+    && true
+#include <stdlib.h>
+#include <string.h>
+#include <MagickWand/MagickWand.h>
+
+// Resize an image from an input memory blob, output as PPM into a new buffer.
+// Returns pointer to malloc'd buffer and writes its size to *out_len.
+// Caller must free via im_free(). Returns NULL on failure.
+unsigned char* im_resize_ppm(const unsigned char* data, size_t len,
+                             int width, int height, size_t* out_len) {
+  MagickWandGenesis();
+  MagickWand *wand = NewMagickWand();
+  if (!wand) { MagickWandTerminus(); return NULL; }
+  MagickBooleanType ok = MagickReadImageBlob(wand, data, len);
+  if (ok == MagickFalse) { DestroyMagickWand(wand); MagickWandTerminus(); return NULL; }
+  // Lanczos is a good default; nearest for speed would be: PointFilter
+  ok = MagickResizeImage(wand, width, height, LanczosFilter);
+  if (ok == MagickFalse) { DestroyMagickWand(wand); MagickWandTerminus(); return NULL; }
+  ok = MagickSetImageFormat(wand, "PPM");
+  if (ok == MagickFalse) { DestroyMagickWand(wand); MagickWandTerminus(); return NULL; }
+  size_t blob_len = 0;
+  unsigned char* blob = MagickGetImageBlob(wand, &blob_len);
+  DestroyMagickWand(wand);
+  MagickWandTerminus();
+  if (!blob || blob_len == 0) return NULL;
+  // Copy to malloc'd buffer the JS can manage with _free
+  unsigned char* out = (unsigned char*)malloc(blob_len);
+  if (!out) { RelinquishMagickMemory(blob); return NULL; }
+  memcpy(out, blob, blob_len);
+  RelinquishMagickMemory(blob);
+  if (out_len) *out_len = blob_len;
+  return out;
+}
+
+void im_free(void* p) {
+  if (p) free(p);
+}
+EOF
+
+RUN emcc /work/wand_ops.c \
+      -I/dist/include/ImageMagick-7 \
+      -DMAGICKCORE_QUANTUM_DEPTH=16 -DMAGICKCORE_HDRI_ENABLE=0 \
+      -L/dist/lib -lMagickWand-7.Q16 -lMagickCore-7.Q16 \
+      -s USE_ZLIB=1 -s USE_LIBPNG=1 -s USE_LIBJPEG=1 \
+      -s ALLOW_MEMORY_GROWTH=1 \
+      -s MODULARIZE=1 -s EXPORT_ES6=1 \
+      -s ENVIRONMENT=web,worker,node \
+      -s EXPORTED_FUNCTIONS='["_im_resize_ppm","_im_free","_malloc","_free"]' \
+      -s EXPORTED_RUNTIME_METHODS='["ccall","cwrap","getValue","setValue"]' \
+      -O3 -o /dist/examples/wand_ops.mjs
+
+RUN echo "- examples/wand_ops.mjs (resize demo: returns PPM blob)" >> /dist/README.txt || true
 
 # Final stage: provide only the dist folder
 FROM scratch AS dist

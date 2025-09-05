@@ -1,0 +1,1 @@
+- examples/wand_ops.mjs (resize demo: returns PPM blob)
